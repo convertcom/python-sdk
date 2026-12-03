@@ -55,6 +55,7 @@ set this header on every tracking request.
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from typing import Any, Dict, Optional, Tuple
@@ -62,9 +63,11 @@ from urllib.parse import urlencode
 
 import httpx
 
-from convert_sdk._internal.redaction import redact_url
+from convert_sdk._internal.redaction import SafeContext, redact_url
 from convert_sdk.config import SDKConfig, TransportConfig
 from convert_sdk.errors import ConfigLoadError, TrackingDeliveryError
+from convert_sdk.events import LifecycleEvent
+from convert_sdk.logging import log_safe
 
 #: Process-wide TTL for the ``?exp=`` config-by-experience memo (qs-02 PY-4 /
 #: decision P3, JS parity: ``CONFIG_BY_EXPERIENCE_TTL = 60000`` ms).
@@ -87,6 +90,22 @@ _CONFIG_BY_EXPERIENCE_LOCK = threading.Lock()
 #: Monkeypatchable wall-clock seam (tests replace this with a fixed/stepping
 #: callable to make TTL expiry deterministic without real sleeping).
 _now = time.time
+
+#: Monkeypatchable wait seam for the ``fetch_config`` retry (tests replace this
+#: with a recorder so no test sleeps on the wall clock).
+_sleep = time.sleep
+
+#: ``fetch_config`` makes at most this many attempts of ``_get_config_json``.
+_CONFIG_FETCH_ATTEMPTS = 3
+
+#: Seconds waited before attempt 2 and attempt 3 of ``fetch_config``.
+_CONFIG_FETCH_WAITS: Tuple[float, ...] = (0.1, 0.3)
+
+
+def _is_retryable_config_error(error: ConfigLoadError) -> bool:
+    """A transport failure (no status) or a 5xx is transient; anything else is final."""
+    status = error.status_code
+    return status is None or 500 <= status <= 599
 
 
 class HttpxTransport:
@@ -203,8 +222,37 @@ class HttpxTransport:
         return body
 
     def fetch_config(self, config: SDKConfig) -> Dict[str, Any]:
+        """Fetch the project config, retrying a transient failure (CAP-9).
+
+        Makes up to ``_CONFIG_FETCH_ATTEMPTS`` attempts, waiting through the
+        ``_sleep`` seam 0.1 s then 0.3 s between them. Only a
+        :class:`~convert_sdk.errors.ConfigLoadError` with no status or a 5xx
+        status is retried. Each retried attempt logs one WARNING with the
+        already-redacted endpoint (never the query, so never the debug token).
+        After the last attempt the last error is raised unchanged.
+        """
         route = self._build_route(config)
-        return self._get_config_json(route)
+        attempt = 1
+        while True:
+            try:
+                return self._get_config_json(route)
+            except ConfigLoadError as error:
+                if attempt >= _CONFIG_FETCH_ATTEMPTS or not _is_retryable_config_error(
+                    error
+                ):
+                    raise
+                log_safe(
+                    LifecycleEvent.CONFIG_UPDATED,
+                    level=logging.WARNING,
+                    target=config.logger,
+                    context=SafeContext(
+                        endpoint=error.endpoint,
+                        status_code=error.status_code,
+                        retry_count=attempt,
+                    ),
+                )
+                _sleep(_CONFIG_FETCH_WAITS[attempt - 1])
+                attempt += 1
 
     def fetch_config_by_experience(
         self, config: SDKConfig, experience_id: str
